@@ -20,6 +20,7 @@ MOTORS_OFF = 109
 REALTIME_DATA_3 = 23
 ERROR = 255
 SPEED_UNIT = 0.1220740379
+MAX_AXIS_SPEED_DPS = 120
 ANGLE_UNIT = 360 / 16384
 
 
@@ -79,8 +80,8 @@ def firmware_name(number: int) -> str:
 
 
 def speed_payload(pitch: float, yaw: float) -> bytes:
-    if not all(math.isfinite(value) and abs(value) <= 60 for value in (pitch, yaw)):
-        raise ValueError("Axis speed must be finite and within ±60 deg/s")
+    if not all(math.isfinite(value) and abs(value) <= MAX_AXIS_SPEED_DPS for value in (pitch, yaw)):
+        raise ValueError(f"Axis speed must be finite and within ±{MAX_AXIS_SPEED_DPS} deg/s")
     # Three mode bytes, followed by (speed, angle) for Roll, Pitch, Yaw.
     return struct.pack("<BBBhhhhhh", 0, 1, 1, 0, 0,
                        round(pitch / SPEED_UNIT), 0, round(yaw / SPEED_UNIT), 0)

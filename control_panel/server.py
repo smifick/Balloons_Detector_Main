@@ -4,6 +4,8 @@ import asyncio
 import hmac
 import json
 import secrets
+import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -13,7 +15,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .engine import Engine
-from .schemas import AimInput, CameraInput, ClientInput, ConnectionInput, JogInput, MotorInput, SettingsInput, TargetInput
+from .laser_serial import LaserSerial
+from .schemas import AimInput, CameraInput, ClientInput, ConnectionInput, JogInput, LaserConnectionInput, MotorInput, SettingsInput, TargetInput
 
 STATIC = Path(__file__).parent / "static"
 
@@ -21,14 +24,21 @@ STATIC = Path(__file__).parent / "static"
 def create_app(engine=None, autostart_camera=True):
     engine = engine or Engine()
     token = secrets.token_urlsafe(32)
+    laser = LaserSerial()
+    ports_lock = threading.Lock()
 
     @asynccontextmanager
     async def lifespan(app):
         engine.start()
         if autostart_camera:
             engine.start_camera(0)
-        yield
-        engine.close()
+        try:
+            yield
+        finally:
+            try:
+                laser.release()
+            finally:
+                engine.close()
 
     app = FastAPI(title="Balloon Control · SimpleBGC", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.engine = engine
@@ -61,6 +71,33 @@ def create_app(engine=None, autostart_camera=True):
     def state():
         return engine.snapshot()
 
+    @app.post("/api/laser/prepare")
+    def laser_prepare(body: LaserConnectionInput):
+        from serial.tools import list_ports
+        with ports_lock:
+            if engine.board_info and engine.board_info.get("port") == body.port:
+                raise ValueError("Выберите отдельный порт для NodeMCU")
+            if body.port not in {port.device for port in list_ports.comports() if port.vid}:
+                raise ValueError("Выберите доступный USB COM-порт")
+            try:
+                laser.prepare(body.port)
+            except (OSError, RuntimeError) as error:
+                raise HTTPException(409, str(error)) from error
+        return {"ok": True}
+
+    @app.post("/api/laser/{operation}")
+    def laser_control(operation: str, body: ClientInput):
+        try:
+            if operation == "release":
+                laser.release(body.client)
+            elif operation in ("hold", "renew"):
+                laser.hold(body.client, renew=operation == "renew")
+            else:
+                raise HTTPException(404)
+        except (OSError, RuntimeError) as error:
+            raise HTTPException(409, str(error)) from error
+        return {"ok": True}
+
     @app.get("/api/ports")
     def ports():
         from serial.tools import list_ports
@@ -76,7 +113,7 @@ def create_app(engine=None, autostart_camera=True):
                 while not await request.is_disconnected():
                     snapshot = engine.snapshot(with_frame=True)
                     yield "data: " + json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n\n"
-                    await asyncio.sleep(0.08)
+                    await asyncio.sleep(1 / 30)
             finally:
                 with engine.lock:
                     if client and engine.owner == client:
@@ -85,14 +122,18 @@ def create_app(engine=None, autostart_camera=True):
 
     @app.post("/api/connect")
     def connect(body: ConnectionInput):
-        if not body.simulated:
-            from serial.tools import list_ports
-            if body.port not in {port.device for port in list_ports.comports()}:
-                raise ValueError("Выберите доступный COM-порт")
-        try:
-            engine.connect(**body.model_dump())
-        except (OSError, TimeoutError, RuntimeError) as error:
-            raise HTTPException(409, str(error))
+        with ports_lock:
+            if not body.simulated:
+                from serial.tools import list_ports
+                if body.port not in {port.device for port in list_ports.comports()}:
+                    raise ValueError("Выберите доступный COM-порт")
+                laser_port = laser.port
+                if laser_port and laser_port.port == body.port:
+                    raise ValueError("Этот COM-порт занят NodeMCU")
+            try:
+                engine.connect(**body.model_dump())
+            except (OSError, TimeoutError, RuntimeError) as error:
+                raise HTTPException(409, str(error))
         return engine.snapshot()
 
     @app.post("/api/disconnect")
@@ -135,13 +176,26 @@ def create_app(engine=None, autostart_camera=True):
 
     @app.post("/api/jog")
     def jog(body: JogInput):
+        received = time.perf_counter()
+        if body.renew:
+            return {"active": engine.renew_jog(body.client)}
+        if not (body.pitch or body.yaw):
+            engine.release_jog(body.client)
+            return {"ok": True}
         if abs(body.pitch) + abs(body.yaw) != 1:
             raise ValueError("Выберите одно направление")
         try:
-            engine.jog(**body.model_dump())
+            written, timing = None, None
+            measurement = engine.jog(body.pitch, body.yaw, body.client)
         except (OSError, TimeoutError, RuntimeError) as error:
             engine.stop("Проверка направления остановлена")
             raise HTTPException(409, str(error))
+        if body.measure:
+            measurement[0].wait(timeout=0.4)
+            written = measurement[1]
+            if written is not None:
+                timing = round((written - received) * 1000, 1)
+            return {"serial_write_ms": timing}
         return engine.snapshot()
 
     @app.post("/api/home")

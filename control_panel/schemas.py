@@ -1,5 +1,7 @@
 from pydantic import BaseModel, ConfigDict, Field
 
+from .sbgc import MAX_AXIS_SPEED_DPS
+
 
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -7,7 +9,7 @@ class Input(BaseModel):
 
 class SettingsInput(Input):
     confidence: float = Field(default=0.35, ge=0.35, le=0.99)
-    max_speed: float = Field(default=6, ge=0.5, le=30)
+    max_speed: float = Field(default=6, ge=0.5, le=MAX_AXIS_SPEED_DPS)
     gain_yaw: float = Field(default=8, ge=0.5, le=40)
     gain_pitch: float = Field(default=8, ge=0.5, le=40)
     deadband_px: float = Field(default=7, ge=1, le=50)
@@ -19,6 +21,7 @@ class SettingsInput(Input):
     aim_x_percent: float = Field(default=0, ge=-40, le=40)
     aim_y_percent: float = Field(default=0, ge=-40, le=40)
     braking_lookahead: float = Field(default=0.28, ge=0, le=0.35)
+    fall_mode_v2: bool = False
 
 
 class ConnectionInput(Input):
@@ -32,9 +35,15 @@ class ClientInput(Input):
     client: str = Field(min_length=8, max_length=80)
 
 
+class LaserConnectionInput(ClientInput):
+    port: str = Field(pattern=r'^COM[1-9][0-9]*$', max_length=12)
+
+
 class JogInput(ClientInput):
     pitch: int = Field(default=0, ge=-1, le=1)
     yaw: int = Field(default=0, ge=-1, le=1)
+    measure: bool = False
+    renew: bool = False
 
 
 class TargetInput(Input):

@@ -38,7 +38,9 @@ def test_control_axis_order_and_stop_packet():
     assert modes_and_axes[3:5] == (0, 0)
     assert modes_and_axes[5] < 0 and modes_and_axes[7] > 0
     assert struct.unpack("<BBBhhhhhh", speed_payload(0, 0))[3:] == (0,) * 6
-    for bad in (float("nan"), float("inf"), 61):
+    maximum = struct.unpack("<BBBhhhhhh", speed_payload(120, -120))
+    assert maximum[5] == 983 and maximum[7] == -983
+    for bad in (float("nan"), float("inf"), 121):
         with pytest.raises(ValueError):
             speed_payload(bad, 0)
 
@@ -308,7 +310,48 @@ def test_loss_stops_motion_without_switching_to_another_target(engine):
     engine.control_tick(dt=0.02)
     assert engine.command == {"pitch": 0, "yaw": 0}
     assert engine.selected_id == selected
-    assert engine.active  # May re-acquire this same ID within 0.6 s.
+    assert engine.active
+
+
+def test_following_waits_for_selected_balloon_after_one_second(engine, monkeypatch):
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    engine.connect(simulated=True)
+    engine.camera_status = 'live'
+    client = 'test-client-123'
+
+    def balloon(x):
+        return detection((x, 200, x + 30, 230))
+
+    def frame(items, interval=.033):
+        clock[0] += interval
+        engine.frame_at = clock[0]
+        engine.tracker.update(items, clock[0])
+        engine.heartbeat(client)
+        engine.control_tick()
+
+    for _ in range(3):
+        frame([balloon(140), balloon(430)])
+    selected = engine.tracker.confirmed(clock[0])[1]['id']
+    engine.select(selected)
+    engine.arm(client)
+    for _ in range(10):
+        frame([], .10)
+    assert engine.active and engine.selected_id == selected
+    assert not engine.tracker.tracks[selected].visible
+    assert engine.command == {'pitch': 0, 'yaw': 0}
+
+    for _ in range(3):
+        frame([balloon(210)])
+    assert engine.snapshot()['tracking']['target'] is None
+    assert engine.command == {'pitch': 0, 'yaw': 0}
+
+    frame([balloon(500), balloon(210)])
+    assert engine.command == {'pitch': 0, 'yaw': 0}
+    frame([balloon(210), balloon(500)])
+    assert engine.active and engine.selected_id == selected
+    assert engine.snapshot()['tracking']['target']['id'] == selected
+    assert engine.command['yaw'] > 0
 
 
 def test_displayed_error_is_relative_to_calibrated_aim(engine):
@@ -537,3 +580,137 @@ def test_power_on_references_limits_once_but_resume_preserves_reference(engine):
     assert engine.home==reference  # Idempotent ON must not shift the travel envelope.
     engine.stop()
     assert engine.home==reference
+
+
+def test_fast_balloon_keeps_id_after_short_detection_gap():
+    tracker = Tracker()
+    for n in range(12):
+        x = 100 + 15*n
+        tracks = tracker.update([detection((x, 100, x+16, 116))], 1+n*.03)
+    selected = tracks[0]["id"]
+    assert tracker.update([], 1.4) == []
+    # Constant 500 px/s, 0.30 s since the last observation. Previously the
+    # prediction stopped at 0.20 s and assigned a new ID at this position.
+    assert tracker.update([detection((415,100,431,116))], 1.63) == []
+    tracks = tracker.update([detection((430,100,446,116))], 1.66)
+    assert [t["id"] for t in tracks] == [selected]
+
+
+def test_ambiguous_crossing_does_not_assign_either_balloon():
+    tracker = Tracker()
+    for t in (1,1.03,1.06):
+        tracker.update([detection((100,100,116,116))], t)
+    selected = tracker.confirmed(1.06)[0]["id"]
+    assert tracker.update([detection((94,100,110,116)),
+                           detection((106,100,122,116))], 1.09) == []
+    assert not tracker.tracks[selected].visible
+    assert len(tracker.tracks) == 1
+
+
+def test_recovery_requires_two_real_frames_and_expiry_still_changes_id():
+    tracker = Tracker()
+    for t in (1,1.03,1.06):
+        tracker.update([detection()],t)
+    selected = tracker.confirmed(1.06)[0]["id"]
+    assert tracker.update([],1.09) == []
+    assert tracker.update([detection()],1.12) == []
+    assert tracker.update([detection()],1.15)[0]["id"] == selected
+    tracker.update([],1.8)
+    assert selected not in tracker.tracks
+    assert tracker.update([detection()],1.83) == []
+    assert tracker.update([detection()],1.86) == []
+    assert tracker.update([detection()],1.89)[0]["id"] != selected
+
+
+@pytest.mark.parametrize("age,allowed", [(0.25,True),(0.299,True),(0.301,False)])
+def test_frame_timeout_300ms_controls_selection_display_and_motion(engine, monkeypatch, age, allowed):
+    selected=ready_engine(engine)
+    now=time.monotonic()
+    monkeypatch.setattr('control_panel.engine.time.monotonic',lambda:now)
+    engine.frame_at=now-age
+    track=engine.tracker.tracks[selected]
+    track.seen_at=now-age
+    assert bool(engine.tracker.confirmed(now)) is allowed
+    assert bool(engine.snapshot()['tracks']) is allowed
+    engine.control_tick(now=now)
+    assert engine.active  # A short stale interval pauses motion without disarming.
+    if allowed:
+        assert engine.command['yaw']>0
+        engine.stop()
+        engine.select(selected)
+        engine.arm('test-client-123')
+    else:
+        assert engine.command == {'pitch':0,'yaw':0}
+        with pytest.raises(ValueError): engine.select(selected)
+        with pytest.raises(ValueError): engine.arm('test-client-123')
+
+
+def test_braking_retains_velocity_across_250ms_video_interval():
+    motion=MotionControl()
+    settings=MotionSettings(max_speed=30,gain_yaw=4,deadband_px=1,acceleration=120)
+    def target(stamp,x): return {'id':1,'observed_at':stamp,'box':[x-5,235,x+5,245]}
+    motion.compute(target(1,420),(640,480),(0,0),settings,.02)
+    motion.compute(target(1.25,340),(640,480),(0,0),settings,.02)
+    assert motion.image_velocity[0]<-200
+    assert motion.yaw_speed == 0
+    # A repeated control tick does not erase the measured approach velocity.
+    motion.compute(target(1.25,340),(640,480),(0,0),settings,.02)
+    assert motion.image_velocity[0]<-200
+    # A truly stale observation gap still resets the prediction.
+    motion.compute(target(1.56,340),(640,480),(0,0),settings,.02)
+    assert motion.image_velocity == [0,0]
+
+
+def test_slow_feedback_does_not_cap_speed_but_stale_observation_stops():
+    settings=MotionSettings(max_speed=30,acceleration=120,gain_yaw=4,deadband_px=1)
+    motion=MotionControl()
+    target={'id':1,'observed_at':1,'box':[1200,535,1210,545]}
+    for _ in range(100):
+        _,speed,ex,ey=motion.compute(target,(1440,1080),(0,0),settings,.02,now=1.1,frame_interval=.2)
+    assert 20<speed<=30
+    assert ex==485 and ey==0
+    _,speed,_,_=motion.compute(target,(1440,1080),(0,0),settings,.02,now=1.301,frame_interval=.2)
+    assert speed==0
+
+
+@pytest.mark.parametrize('sign',[-1,1])
+def test_hd_five_fps_delayed_feedback_converges(sign):
+    settings=MotionSettings(max_speed=30,acceleration=40,gain_yaw=4,deadband_px=1)
+    motion=MotionControl()
+    dt=.02
+    error=sign*400.0
+    velocity=0.0
+    history=[error]*7
+    target=None
+    errors=[]
+    for n in range(2000):
+        now=1+n*dt
+        delayed=history.pop(0)
+        history.append(error)
+        if n%10==0:
+            target={'id':1,'observed_at':now-.12,'box':[715+delayed,535,725+delayed,545]}
+        _,command,_,_=motion.compute(target,(1440,1080),(0,0),settings,dt,now=now,frame_interval=.2)
+        velocity+=max(-60*dt,min(60*dt,(command-velocity)*dt/.16))
+        error-=velocity*(1440/65)*dt
+        errors.append(error)
+    assert max(abs(e) for e in errors[-100:])<2
+    assert max(-sign*e for e in errors)<5
+
+
+def test_slow_hd_frame_pauses_then_resumes_same_target(engine):
+    selected=ready_engine(engine)
+    now=time.monotonic()
+    engine.frame_at=now-.32
+    engine.tracker.tracks[selected].seen_at=now-.32
+    engine.control_tick(now=now)
+    assert engine.active
+    assert engine.command=={'pitch':0,'yaw':0}
+    engine.frame_at=now
+    engine.tracker.update([detection()],now)
+    engine.control_tick(now=now)
+    assert engine.active and engine.selected_id==selected
+    assert engine.command['yaw']>0
+    engine.frame_at=now-.61
+    engine.control_tick(now=now)
+    assert not engine.active
+    assert engine.command=={'pitch':0,'yaw':0}

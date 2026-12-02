@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" fill="none">
+  <defs>
+    <linearGradient id="mane" x1="30" y1="45" x2="130" y2="145" gradientUnits="userSpaceOnUse"><stop stop-color="#ff789b"/><stop offset=".22" stop-color="#ffcb84"/><stop offset=".43" stop-color="#f9eb98"/><stop offset=".62" stop-color="#8de3c0"/><stop offset=".8" stop-color="#91c9ff"/><stop offset="1" stop-color="#bf9bff"/></linearGradient>
+    <linearGradient id="horn" x1="100" y1="9" x2="107" y2="57" gradientUnits="userSpaceOnUse"><stop stop-color="#fff5b4"/><stop offset="1" stop-color="#e4a5f8"/></linearGradient>
+  </defs>
+  <path d="M70 46C34 44 20 74 28 99c-13 22-4 42 13 48 9-16 29-20 46-17l17-67Z" fill="url(#mane)"/>
+  <path d="m94 54 18-44 1 50" fill="url(#horn)" stroke="#e9c2ff" stroke-width="2" stroke-linejoin="round"/>
+  <path d="m102 33 11 5m-15 5 15 6" stroke="#bd87cf" stroke-width="2"/>
+  <path d="M56 133c14-21 17-44 14-57L57 47c-2-7 1-13 6-14l22 21c18-4 30 3 35 16l17 24c8 11 1 25-12 25l-23-3-7 22c-12 6-26 5-39-5Z" fill="#fcf3ff" stroke="#dbb8f1" stroke-width="3" stroke-linejoin="round"/>
+  <path d="m66 47 10 18-10-6Z" fill="#f2a4d5"/>
+  <path d="M68 65c17 3 25-3 32-12-11-8-28-10-37 0" fill="url(#mane)"/>
+  <path d="M99 81c4 5 9 5 13 0" stroke="#6e477e" stroke-width="3.5" stroke-linecap="round"/>
+  <ellipse cx="111" cy="95" rx="8" ry="5" fill="#f6b2d8"/>
+  <circle cx="128" cy="104" r="2" fill="#9460a5"/>
+  <path d="m31 25 3 8 8 3-8 3-3 8-3-8-8-3 8-3Zm104 24 2 6 6 2-6 2-2 6-2-6-6-2 6-2Z" fill="#e8b6ff"/>
+</svg>

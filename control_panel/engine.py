@@ -6,23 +6,58 @@ import copy
 import json
 import math
 import os
+import queue
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .sbgc import SimpleBGC, SimulatedBGC
-from .tracking import MotionControl, MotionSettings, Tracker, aim_point
+from .tracking import MotionControl, MotionSettings, Tracker, aim_point, FRAME_MAX_AGE
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def publish_latest(slot, sample):
+    # One producer per slot. The consumer may empty it between the two calls.
+    try:
+        slot.get_nowait()
+    except queue.Empty:
+        pass
+    slot.put_nowait(sample)
+
+
+class FrameRate:
+    def __init__(self):
+        self.times = deque(maxlen=512)
+        self.lock = threading.Lock()
+
+    def _trim(self, now):
+        while self.times and self.times[0] < now - 2:
+            self.times.popleft()
+
+    def record(self, now):
+        with self.lock:
+            self.times.append(now)
+            self._trim(now)
+
+    def value(self):
+        with self.lock:
+            self._trim(time.perf_counter())
+            if len(self.times) < 2:
+                return 0.0
+            elapsed = self.times[-1] - self.times[0]
+            return (len(self.times) - 1) / elapsed if elapsed > 0 else 0.0
 
 
 class Engine:
     def __init__(self):
         self.lock = threading.RLock()
         self.shutdown_event = threading.Event()
+        self.control_wakeup = threading.Event()
         self.settings = MotionSettings()
         settings_path = ROOT / "panel_settings.json"
         if settings_path.is_file():
@@ -33,7 +68,7 @@ class Engine:
                 self.settings = MotionSettings(**values.model_dump())
             except Exception:
                 pass
-        self.tracker = Tracker()
+        self.tracker = Tracker(recovery_age=2.5)
         self.motion = MotionControl()
         self.board = None
         self.board_info = None
@@ -51,12 +86,14 @@ class Engine:
         self.owner = None
         self.heartbeat_at = 0.0
         self.jog_until = 0.0
+        self.jog_write = None
         self.jog_rates = (0.0, 0.0)
         self.command = {"pitch": 0.0, "yaw": 0.0}
         self.error_px = {"x": 0.0, "y": 0.0}
         self.reason = "Выберите шарик на видео"
         self.camera_status = "off"
         self.camera_error = None
+        self.capture_info = {}
         self.camera_source = 0
         self.camera_generation = 0
         self.camera_thread = None
@@ -65,7 +102,14 @@ class Engine:
         self.dimensions = (640, 480)
         self.frame_b64 = None
         self.fps = 0.0
+        self.camera_rate = FrameRate()
+        self.yolo_rate = FrameRate()
+        self.publish_rate = FrameRate()
         self.inference_ms = 0.0
+        self.frame_pipeline_ms = {}
+        self.frame_capture_timer = None
+        self.tracker_ready_timer = None
+        self.auto_command_timing = None
         self.device = "—"
         self.events = deque(maxlen=40)
         self.log("Панель готова. Управление остановлено.")
@@ -131,7 +175,11 @@ class Engine:
 
     def _stop_locked(self, reason):
         self.active = False
+        self.auto_command_timing = None
         self.jog_until = 0
+        if self.jog_write is not None:
+            self.jog_write[0].set()
+            self.jog_write = None
         self.owner = None
         self.motion.reset()
         self.command = {"pitch": 0.0, "yaw": 0.0}
@@ -152,7 +200,7 @@ class Engine:
             track = self.tracker.tracks.get(track_id)
             now = time.monotonic()
             if track_id is not None and (not track or not track.visible or
-                    track.streak < self.tracker.confirmations or now - track.seen_at > 0.2):
+                    not self.tracker.ready(track) or now - track.seen_at > FRAME_MAX_AGE):
                 raise ValueError("Цель уже не видна. Выберите шарик на текущем кадре.")
             self._stop_locked("Цель выбрана. Нажмите «Начать наведение».")
             self.selected_id = track_id
@@ -192,10 +240,10 @@ class Engine:
             now = time.monotonic()
             if self.active and self.owner != client:
                 raise ValueError("Управление уже запущено в другой вкладке")
-            if self.camera_status != "live" or now - self.frame_at > 0.2:
+            if self.camera_status != "live" or now - self.frame_at > FRAME_MAX_AGE:
                 raise ValueError("Нет свежего изображения камеры")
             track = self.tracker.tracks.get(self.selected_id)
-            if not track or not track.visible or track.streak < self.tracker.confirmations or now - track.seen_at > 0.2:
+            if not track or not track.visible or not self.tracker.ready(track) or now - track.seen_at > FRAME_MAX_AGE:
                 raise ValueError("Выберите подтверждённую цель на видео")
             self._configure_locked()
             self.owner = client
@@ -220,6 +268,24 @@ class Engine:
             self.jog_until = time.monotonic() + 0.2
             self.owner = client
             self.heartbeat_at = time.monotonic()
+            write = [threading.Event(), None]
+            self.jog_write = write
+            self.control_wakeup.set()
+            return write
+
+    def renew_jog(self, client):
+        with self.lock:
+            now = time.monotonic()
+            if self.owner != client or self.jog_until <= now:
+                return False
+            self.jog_until = now + 0.2
+            self.heartbeat_at = now
+            return True
+
+    def release_jog(self, client):
+        with self.lock:
+            if self.owner == client and self.jog_until:
+                self._stop_locked("Ручное управление остановлено")
 
     def set_home(self):
         with self.lock:
@@ -269,6 +335,7 @@ class Engine:
                     self.log(self.reason, "warning")
                 offsets = (self.angles["pitch"] - self.home["pitch"], self.angles["yaw"] - self.home["yaw"])
                 pitch = yaw = 0.0
+                following_frame = False
                 if self.jog_until > now:
                     pitch, yaw = self.jog_rates
                     if (pitch > 0 and offsets[0] >= self.settings.pitch_limit - 1) or (pitch < 0 and offsets[0] <= -self.settings.pitch_limit + 1):
@@ -279,19 +346,23 @@ class Engine:
                     self._stop_locked("Проверка направления завершена")
                 elif self.active:
                     track = self.tracker.tracks.get(self.selected_id)
-                    if self.camera_status != "live" or now - self.frame_at > 0.2:
+                    if self.camera_status != "live" or now - self.frame_at > self.tracker.max_age:
                         self._stop_locked("Камера не отдаёт свежие кадры")
-                    elif not track:
-                        self._stop_locked("Выбранная цель потеряна. Выберите шарик снова.")
-                        self.log(self.reason, "warning")
-                    elif not track.visible or track.streak < self.tracker.confirmations or now - track.seen_at > 0.15:
+                    elif now - self.frame_at > FRAME_MAX_AGE:
+                        # Stop physical motion at 300 ms, but tolerate one slow
+                        # HD frame without cancelling the user's selected target.
                         self.motion.reset()
-                        self.reason = "Цель временно не видна — движение остановлено"
+                        self.reason = "Ожидание свежего кадра — движение остановлено"
+                    elif not track or not self.tracker.ready(track) or now - track.seen_at > FRAME_MAX_AGE:
+                        self.motion.reset()
+                        self.reason = "Ожидаем возвращения выбранного шарика — подвес остановлен"
                     else:
                         pitch, yaw, ex, ey = self.motion.compute(track.public(), self.dimensions,
-                                                                offsets, self.settings, dt)
+                                                                offsets, self.settings, dt, now=now,
+                                                                frame_interval=1 / max(self.fps, 1) if self.fps else None)
+                        following_frame = bool(pitch or yaw)
                         self.error_px = {"x": ex, "y": ey}
-                        if abs(ex) <= self.settings.deadband_px and abs(ey) <= self.settings.deadband_px:
+                        if not following_frame and abs(ex) <= self.settings.deadband_px and abs(ey) <= self.settings.deadband_px:
                             self.reason = ("Цель в точке прицеливания" if
                                            self.settings.aim_x_percent or self.settings.aim_y_percent
                                            else "Цель в центре")
@@ -305,11 +376,28 @@ class Engine:
                             self.reason = "Ограничение " + "; ".join(parts) + ". Цель ещё не в центре."
                         elif self.motion.braking_axes and abs(pitch) < 0.01 and abs(yaw) < 0.01:
                             self.reason = "Торможение перед точкой прицеливания"
+                        elif self.motion.fall_mode_v2_active:
+                            self.reason = "Падение v2: наведение без замедления у центра"
                         else:
                             self.reason = "Наведение на центр выбранного шарика"
                 # Re-arm firmware watchdog while connected and in serial control.
                 if self.board.configured:
                     self.board.speed(pitch, yaw)
+                    if (following_frame and self.frame_capture_timer is not None and
+                            (self.auto_command_timing is None or
+                             self.auto_command_timing["frame_number"] != self.frame_number)):
+                        written = time.perf_counter()
+                        self.auto_command_timing = {
+                            "frame_number": self.frame_number,
+                            "captured_at": self.frame_at,
+                            "written_at": time.monotonic(),
+                            "capture_to_write_ms": round((written - self.frame_capture_timer) * 1000, 1),
+                            "tracker_to_write_ms": round((written - self.tracker_ready_timer) * 1000, 1),
+                        }
+                    if self.jog_write is not None and (pitch or yaw) and self.jog_until > now:
+                        self.jog_write[1] = time.perf_counter()
+                        self.jog_write[0].set()
+                        self.jog_write = None
                 self.command = {"pitch": pitch, "yaw": yaw}
             except Exception as error:
                 self._stop_locked("Ошибка связи с контроллером")
@@ -325,10 +413,12 @@ class Engine:
     def _control_loop(self):
         previous = time.monotonic()
         while not self.shutdown_event.is_set():
+            self.control_wakeup.clear()
             started = time.monotonic()
             self.control_tick(started, started - previous)
             previous = started
-            self.shutdown_event.wait(max(0, 0.02 - (time.monotonic() - started)))
+            # React to a new detection instead of waiting for the next periodic tick.
+            self.control_wakeup.wait(max(0, 0.02 - (time.monotonic() - started)))
 
     def start_camera(self, source=0):
         with self.lock:
@@ -343,6 +433,11 @@ class Engine:
             self.camera_status = "starting"
             self.camera_error = None
             self.frame_b64 = None
+            self.frame_pipeline_ms = {}
+            self.fps = 0.0
+            self.camera_rate = FrameRate()
+            self.yolo_rate = FrameRate()
+            self.publish_rate = FrameRate()
             self.camera_thread = threading.Thread(target=self._camera_loop, args=(source, generation),
                                                   name="balloon-camera", daemon=True)
             self.camera_thread.start()
@@ -361,70 +456,131 @@ class Engine:
             thread.join(timeout=3)
 
     def _camera_loop(self, source, generation):
-        cap = None
+        capture_stop = threading.Event()
+        reader = None
+        detector_worker = None
+        encoder = None
         try:
             import cv2
-            import torch
-            os.environ.setdefault("YOLO_CONFIG_DIR", str(ROOT / ".yolo"))
-            from ultralytics import YOLO
-            from detection_filter import filter_result, load_regions
-            weights = ROOT / "models/balloon.pt"
-            if not weights.is_file():
-                weights = ROOT / "runs/balloon_yolov8n/weights/best.pt"
-            if not weights.is_file():
-                raise FileNotFoundError("Не найдены обученные веса детектора")
-            device = 0 if torch.cuda.is_available() else "cpu"
-            model = YOLO(str(weights))
-            cap = cv2.VideoCapture(source, cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY)
-            if not cap.isOpened():
-                raise RuntimeError(f"Камера {source} недоступна. Закройте другие программы с камерой.")
+            from .balloon_detector import BalloonDetector
+            camera_rate, yolo_rate, publish_rate = self.camera_rate, self.yolo_rate, self.publish_rate
             config_path = ROOT / "camera_config.json"
             camera_config = json.loads(config_path.read_text(encoding="utf-8")).get(str(source), {}) if config_path.is_file() else {}
-            if camera_config:
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(camera_config["capture_width"]))
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(camera_config["capture_height"]))
+            from .camera_capture import configure_capture
+            frames = queue.Queue(maxsize=1)
+            capture_info = queue.Queue(maxsize=1)
+
+            def capture():
+                cap = cv2.VideoCapture(source, cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY)
+                output = capture_info
+                try:
+                    if not cap.isOpened():
+                        raise RuntimeError(f"Камера {source} недоступна. Закройте другие программы с камерой.")
+                    output.put(configure_capture(cap, camera_config))
+                    output = frames
+                    while not capture_stop.is_set():
+                        ok, frame = cap.read()
+                        if not ok or frame is None:
+                            raise RuntimeError("Камера перестала отдавать кадры")
+                        captured_at = time.monotonic()
+                        capture_timer = time.perf_counter()
+                        camera_rate.record(capture_timer)
+                        publish_latest(output, (frame, captured_at, capture_timer))
+                except Exception as error:
+                    publish_latest(output, error)
+                finally:
+                    cap.release()
+
+            reader = threading.Thread(target=capture, name="camera-capture", daemon=True)
+            reader.start()
+            try:
+                info = capture_info.get(timeout=15)
+            except queue.Empty:
+                raise RuntimeError("Камера не завершила запуск за 15 секунд") from None
+            if isinstance(info, Exception):
+                raise info
+            with self.lock:
+                if generation != self.camera_generation:
+                    return
+                self.capture_info = info
             inference_size = int(camera_config.get("inference_size", 640))
             from .camera_geometry import center_crop_reference
-            regions = None
-            previous = time.monotonic()
+
+            def encode_frame(frame):
+                started = time.perf_counter()
+                ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                if not ok:
+                    raise RuntimeError("Не удалось подготовить изображение камеры")
+                payload = base64.b64encode(encoded).decode("ascii")
+                return payload, (time.perf_counter() - started) * 1000
+
+            encoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera-jpeg")
+            results = queue.Queue(maxsize=1)
+
+            def recognize():
+                try:
+                    detector = BalloonDetector(ROOT, source, inference_size)
+                    while not capture_stop.is_set():
+                        try:
+                            sample = frames.get(timeout=0.2)
+                        except queue.Empty:
+                            continue
+                        if isinstance(sample, Exception):
+                            raise sample
+                        frame, captured_at, capture_timer = sample
+                        if camera_config.get("center_crop_to_reference", False):
+                            frame = center_crop_reference(frame)
+                        height, width = frame.shape[:2]
+                        threshold = self.settings.confidence
+                        encoded = encoder.submit(encode_frame, frame)
+                        infer_start = time.perf_counter()
+                        detections = detector.detect(frame, threshold)
+                        completed = time.perf_counter()
+                        yolo_rate.record(completed)
+                        frame_b64, encode_ms = encoded.result()
+                        publish_latest(results, (captured_at, capture_timer, width, height, detections,
+                                                 frame_b64, encode_ms, infer_start, completed, detector.device_name))
+                except Exception as error:
+                    publish_latest(results, error)
+
+            detector_worker = threading.Thread(target=recognize, name="balloon-yolo", daemon=True)
+            detector_worker.start()
             while not self.shutdown_event.is_set():
                 with self.lock:
                     if generation != self.camera_generation:
                         return
-                    threshold = self.settings.confidence
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    raise RuntimeError("Камера перестала отдавать кадры")
-                if camera_config.get("center_crop_to_reference", False):
-                    frame = center_crop_reference(frame)
-                height, width = frame.shape[:2]
-                if regions is None:
-                    regions = load_regions(ROOT / "camera_exclusions.json", source, frame.shape)
-                infer_start = time.monotonic()
-                result = model.predict(frame, conf=threshold, iou=0.4, imgsz=inference_size, device=device, verbose=False)[0]
-                inference_ms = (time.monotonic() - infer_start) * 1000
-                result.update(boxes=result.boxes.data[result.boxes.conf >= threshold])
-                filter_result(result, regions)
-                detections = [{"box": box.xyxy[0].tolist(), "confidence": float(box.conf[0])} for box in result.boxes]
-                ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                if not ok:
-                    raise RuntimeError("Не удалось подготовить изображение камеры")
-                now = time.monotonic()
+                try:
+                    sample = results.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if isinstance(sample, Exception):
+                    raise sample
+                (captured_at, capture_timer, width, height, detections, frame_b64,
+                 encode_ms, infer_start, completed, device_name) = sample
                 with self.lock:
                     if generation != self.camera_generation:
                         return
-                    self.tracker.update(detections, now)
+                    self.tracker.update(detections, captured_at)
+                    self.frame_capture_timer = capture_timer
+                    self.tracker_ready_timer = time.perf_counter()
                     self.dimensions = (width, height)
-                    self.frame_at = now
+                    self.frame_at = captured_at
                     self.frame_number += 1
-                    self.frame_b64 = base64.b64encode(encoded).decode("ascii")
-                    self.inference_ms = inference_ms
-                    self.fps = 0.9 * self.fps + 0.1 / max(now - previous, 0.001) if self.fps else 1 / max(now - previous, 0.001)
-                    self.device = "RTX 3060 / CUDA" if device == 0 else "CPU"
+                    self.frame_b64 = frame_b64
+                    self.inference_ms = (completed - infer_start) * 1000
+                    self.frame_pipeline_ms = {
+                        "capture_to_inference": round((infer_start - capture_timer) * 1000, 1),
+                        "encode": round(encode_ms, 1),
+                        "capture_to_tracker": round((self.tracker_ready_timer - capture_timer) * 1000, 1),
+                    }
+                    publish_rate.record(self.tracker_ready_timer)
+                    self.fps = publish_rate.value()
+                    self.device = device_name
                     if self.camera_status != "live":
                         self.log(f"Камера {source}: {width}×{height}, детектор готов")
                     self.camera_status = "live"
-                previous = now
+                    if self.active:
+                        self.control_wakeup.set()
         except Exception as error:
             with self.lock:
                 if generation == self.camera_generation:
@@ -433,13 +589,18 @@ class Engine:
                     self._stop_locked("Ошибка камеры — наведение остановлено")
                     self.log(str(error), "error")
         finally:
-            if cap:
-                cap.release()
+            capture_stop.set()
+            if detector_worker:
+                detector_worker.join(timeout=2)
+            if encoder:
+                encoder.shutdown(cancel_futures=True)
+            if reader:
+                reader.join(timeout=2)
 
     def snapshot(self, with_frame=False):
         with self.lock:
             now = time.monotonic()
-            tracks = self.tracker.confirmed(now) if self.camera_status == "live" and now - self.frame_at < 0.2 else []
+            tracks = self.tracker.confirmed(now) if self.camera_status == "live" and now - self.frame_at <= FRAME_MAX_AGE else []
             target = next((track for track in tracks if track["id"] == self.selected_id), None)
             if target:
                 cx, cy = target["center"]
@@ -447,16 +608,22 @@ class Engine:
                 error = {"x": cx - ax, "y": cy - ay}
             else:
                 error = {"x": None, "y": None}
-            state = {"camera": {"status": self.camera_status, "error": self.camera_error,
+            state = {"camera": {**self.capture_info, "status": self.camera_status, "error": self.camera_error,
                                 "source": self.camera_source, "width": self.dimensions[0], "height": self.dimensions[1],
-                                "fps": round(self.fps, 1), "inference_ms": round(self.inference_ms, 1), "device": self.device,
-                                "frame_age_ms": round((now - self.frame_at) * 1000) if self.frame_at else None},
+                                "fps": round(self.publish_rate.value(), 1),
+                                "capture_fps": round(self.camera_rate.value(), 1),
+                                "yolo_fps": round(self.yolo_rate.value(), 1),
+                                "inference_ms": round(self.inference_ms, 1), "device": self.device,
+                                "frame_age_ms": round((now - self.frame_at) * 1000) if self.frame_at else None,
+                                "pipeline_ms": self.frame_pipeline_ms.copy()},
                      "controller": {"connected": self.board is not None, "info": self.board_info,
                                     "motors_enabled": self.board.motors_on if self.board and now - self.board.motors_at < 1.5 else None,
                                     "error": self.board_error, "angles": self.angles.copy(),
+                                    "angles_received_at": self.telemetry_at or None,
                                     "offsets": {key: self.angles[key] - self.home[key] for key in ("pitch", "yaw")},
                                     "watchdog_configured": bool(self.board and self.board.configured)},
                      "tracking": {"active": self.active, "selected_id": self.selected_id, "target": target,
+                                  "command_timing": self.auto_command_timing,
                                   "error_px": error, "command": self.command.copy(), "reason": self.reason,
                                   "limited_axes": self.motion.limited_axes[:],
                                   "confirmations": self.tracker.confirmations},
