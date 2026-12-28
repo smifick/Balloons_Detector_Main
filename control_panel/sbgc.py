@@ -15,7 +15,6 @@ BOARD_INFO = 86
 GET_ANGLES = 73
 CONTROL = 67
 CONTROL_CONFIG = 90
-SET_ADJ_VARS = 31
 MOTORS_ON = 77
 MOTORS_OFF = 109
 REALTIME_DATA_3 = 23
@@ -88,34 +87,18 @@ def speed_payload(pitch: float, yaw: float) -> bytes:
                        round(pitch / SPEED_UNIT), 0, round(yaw / SPEED_UNIT), 0)
 
 
-def control_config_payload(timeout_ms: int = 500, acceleration_dps2: float = 0) -> bytes:
+def control_config_payload(timeout_ms: int = 500) -> bytes:
     if not 100 <= timeout_ms <= 2000:
         raise ValueError("Invalid command timeout")
-    if not math.isfinite(acceleration_dps2) or acceleration_dps2 < 0:
-        raise ValueError("Acceleration must be finite and non-negative")
     data = bytearray(41)
     struct.pack_into("<H", data, 0, timeout_ms)
-    # ANGLE_LPF and SPEED_LPF: 0 is no filtering. RC_LPF 0 means "do not change".
-    # ACC_LIMIT is degrees/s² since firmware 2.70b1; 0 means "do not change".
-    limit = min(65535, int(round(acceleration_dps2)))
+    # Keep priorities and GUI acceleration settings. LPF 0 is no filtering.
     for axis in range(3):
-        struct.pack_into("<H", data, 10 + axis * 7, limit)
+        data[7 + axis * 7] = 0
+        data[8 + axis * 7] = 0
     # FLAG_NO_CONFIRM applies to CONTROL; CONFIG still returns confirmation.
     struct.pack_into("<H", data, 29, 1)
     return bytes(data)
-
-
-def acceleration_payload(acceleration_dps2: float) -> bytes:
-    """Runtime ACC_LIMITER for roll, pitch and yaw. Not written to EEPROM."""
-    if not math.isfinite(acceleration_dps2) or not 0 <= acceleration_dps2 <= 10000:
-        raise ValueError("Acceleration must be from 0 to 10000 deg/s²")
-    value = int(round(acceleration_dps2))
-    # IDs 39..41 are ACC_LIMITER_ROLL/PITCH/YAW, unit 1 deg/s². CMD_SET_ADJ_VARS_VAL.
-    payload = bytearray([3])
-    for var_id in (39, 40, 41):
-        payload.append(var_id)
-        payload += struct.pack("<i", value)
-    return bytes(payload)
 
 
 @dataclass
@@ -124,9 +107,6 @@ class Angles:
     pitch: float
     yaw: float
     received_at: float
-    roll_rate: float = 0.0
-    pitch_rate: float = 0.0
-    yaw_rate: float = 0.0
 
 
 class SimpleBGC:
@@ -189,28 +169,12 @@ class SimpleBGC:
         if len(data) != 18:
             raise RuntimeError("Неверный размер ответа GET_ANGLES")
         values = struct.unpack("<9h", data)
-        # Per axis: IMU angle, target angle, target speed. The speed is the board's
-        # own setpoint, in the same unit as CMD_CONTROL.
-        angles = [values[index] * ANGLE_UNIT for index in (0, 3, 6)]
-        rates = [values[index] * SPEED_UNIT for index in (2, 5, 8)]
-        self.angles = Angles(*angles, time.monotonic(), *rates)
+        self.angles = Angles(*(values[i] * ANGLE_UNIT for i in (0, 3, 6)), time.monotonic())
         return self.angles
 
-    def configure(self, acceleration_dps2: float = 0):
-        firmware = int(self.info.get("firmware_number") or 0)
-        # ACC_LIMIT in this packet exists from 2.70b1. Earlier firmware would read those bytes as something else.
-        packet_accel = acceleration_dps2 if firmware >= 2701 else 0
-        self.request(CONTROL_CONFIG, control_config_payload(acceleration_dps2=packet_accel),
-                     timeout=0.5, confirmation=True)
+    def configure(self):
+        self.request(CONTROL_CONFIG, control_config_payload(), timeout=0.5, confirmation=True)
         self.configured = True
-        if firmware < 2701 and acceleration_dps2 > 0:
-            try:
-                self.request(SET_ADJ_VARS, acceleration_payload(acceleration_dps2), timeout=0.5, confirmation=True)
-            except Exception as error:
-                raise RuntimeError(
-                    "Плата приняла фильтр команд 0, но не приняла явный разгон. "
-                    "На прошивке старше 2.70b1 предел из окна SimpleBGC остаётся."
-                ) from error
 
     def read_motor_state(self):
         data = self.request(REALTIME_DATA_3)
@@ -282,9 +246,8 @@ class SimulatedBGC:
         self.yaw += self.yaw_speed * dt
         self.updated = now
 
-    def configure(self, acceleration_dps2: float = 0):
+    def configure(self):
         self.configured = True
-        self.acceleration = acceleration_dps2
 
     def read_motor_state(self):
         self.motors_at = time.monotonic()
@@ -299,7 +262,7 @@ class SimulatedBGC:
 
     def read_angles(self):
         self._advance()
-        return Angles(0, self.pitch, self.yaw, time.monotonic(), 0.0, self.pitch_speed, self.yaw_speed)
+        return Angles(0, self.pitch, self.yaw, time.monotonic())
 
     def speed(self, pitch, yaw):
         if not self.configured or self.closed:

@@ -1,10 +1,8 @@
 {
   "0": {
-    "capture_width": 1920,
-    "capture_height": 1080,
+    "capture_width": 640,
+    "capture_height": 480,
     "inference_size": 640,
-    "center_crop_to_reference": true,
-    "capture_fourcc": "MJPG",
-    "capture_fps": 60
+    "center_crop_to_reference": true
   }
 }

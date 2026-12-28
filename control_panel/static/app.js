@@ -24,22 +24,6 @@ let settingsSignature = "";
 let eventsSignature = "";
 let toastTimer = null;
 let calibrationMode = false;
-let lastFpsSample = -Infinity;
-
-function setCalibrationMode(enabled) {
-  calibrationMode = enabled;
-  paintFrame();
-}
-
-function syncAimFields(values) {
-  if (lastFrameData) lastFrameData = {...lastFrameData, settings: values};
-  if (settingsDirty) {
-    $("aim-x").value = values.aim_x_percent;
-    $("aim-y").value = values.aim_y_percent;
-  } else {
-    loadSettings(values);
-  }
-}
 
 function aimPoint(data) {
   return [data.camera.width * (0.5 + (data.settings.aim_x_percent || 0) / 100),
@@ -78,17 +62,39 @@ async function action(callback) {
 
 function dot(element, color) { element.className = `status-dot${color ? " " + color : ""}`; }
 function number(value, digits = 0) { return Number.isFinite(value) ? value.toFixed(digits) : "—"; }
-
-function recordFps(camera) {
-  if (camera.status !== "live" || performance.now() - lastFpsSample < 1000) return;
-  lastFpsSample = performance.now();
-  const rows = $("fps-log-rows");
-  const row = rows.insertRow(0);
-  for (const value of [new Date().toLocaleTimeString("ru-RU"), number(camera.capture_fps,1), number(camera.yolo_fps,1)]) {
-    row.insertCell().textContent = value;
-  }
-  if (rows.rows.length > 30) rows.deleteRow(-1);
-  $("fps-log-empty").hidden = true;
+function milliseconds(value) {
+  return Number.isFinite(value)
+    ? `${Number(value).toLocaleString("ru-RU", {minimumFractionDigits: 1, maximumFractionDigits: 1})} мс`
+    : "—";
+}
+function renderTiming(timing) {
+  if (!timing) return;
+  const rows = {
+    "timing-capture": timing.capture_ms,
+    "timing-crop": timing.crop_ms,
+    "timing-inference": timing.inference_ms,
+    "timing-filter": timing.filter_ms,
+    "timing-encode": timing.encode_ms,
+    "timing-lock": timing.lock_ms,
+    "timing-tracker": timing.tracker_ms,
+    "timing-pack": timing.pack_ms,
+    "timing-queue": timing.queue_ms,
+    "timing-angles": timing.angles_ms,
+    "timing-motors": timing.motors_ms,
+    "timing-compute": timing.compute_ms,
+    "timing-write": timing.write_ms,
+    "timing-rest": timing.remainder_ms,
+    "timing-identify": timing.identify_to_command_ms,
+    "cycle-angles": timing.cycle_angles_ms,
+    "cycle-motors": timing.cycle_motors_ms,
+    "cycle-compute": timing.cycle_compute_ms,
+    "cycle-write": timing.cycle_write_ms,
+    "cycle-total": timing.cycle_ms
+  };
+  for (const [id, value] of Object.entries(rows)) $(id).textContent = milliseconds(value);
+  $("timing-total").textContent = Number.isFinite(timing.identify_to_command_ms)
+    ? `${milliseconds(timing.identify_to_command_ms)} до команды`
+    : "нет команды";
 }
 
 function loadSettings(values) {
@@ -105,6 +111,7 @@ function loadSettings(values) {
 
 function render(data) {
   state = data;
+  renderTiming(data.timing);
   const camera = data.camera;
   const controller = data.controller;
   const tracking = data.tracking;
@@ -122,12 +129,11 @@ function render(data) {
   $("simulation-banner").classList.toggle("hidden", !isSimulated);
   $("camera-label").textContent = live ? "В эфире" : camera.status === "starting" ? "Запускается" : camera.status === "error" ? "Ошибка камеры" : "Выключена";
   dot($("camera-dot"), live ? "green" : camera.status === "error" ? "red" : "");
-  if (live || camera.status === "starting") $("camera-source").value = String(camera.source);
+  $("camera-source").value = String(camera.source);
   $("camera-source").disabled = live || camera.status === "starting" || busy;
   $("camera-toggle").textContent = live || camera.status === "starting" ? "Остановить" : "Запустить";
   $("camera-toggle").disabled = busy;
   $("fps").textContent = live ? number(camera.fps, 1) : "—";
-  recordFps(camera);
   $("inference").textContent = live ? number(camera.inference_ms) : "—";
   $("resolution").textContent = `${camera.width} × ${camera.height}`;
   $("video-resolution").textContent = `CAM ${String(camera.source).padStart(2, "0")} · ${camera.width} × ${camera.height}`;
@@ -143,7 +149,6 @@ function render(data) {
   $("selected-title").textContent = tracking.selected_id ? `Шарик #${String(tracking.selected_id).padStart(2,"0")}` : "Цель не выбрана";
   $("selected-subtitle").textContent = tracking.target ? `Уверенность ${Math.round(tracking.target.confidence * 100)}% · цель видна` : tracking.selected_id ? "Ожидаем выбранную цель" : "Нажмите на шарик в кадре";
   $("tracking-reason").textContent = tracking.reason;
-  updateTrackingDelay(tracking);
   const limited = tracking.active && tracking.limited_axes?.length > 0;
   dot($("tracking-dot"), tracking.active ? limited || !tracking.target ? "amber" : "green" : "");
   $("tracking-state").classList.toggle("limited", Boolean(limited));
@@ -282,29 +287,10 @@ function paintFrame() {
       context.moveTo(mx,my-5*ui); context.lineTo(mx,my+5*ui); context.stroke();
     }
   }
-  context.save();
-  context.translate(cx, cy);
-  context.scale(ui, ui);
-  context.strokeStyle = "#73d9ed";
-  context.lineWidth = 1.5;
-  context.lineJoin = "round";
-  context.beginPath();
-  context.moveTo(-7, 9);
-  context.lineTo(-7, -12);
-  context.bezierCurveTo(-7, -24, 7, -24, 7, -12);
-  context.lineTo(7, 9);
-  context.bezierCurveTo(23, 5, 23, 27, 8, 24);
-  context.quadraticCurveTo(3, 24, 0, 20);
-  context.quadraticCurveTo(-3, 24, -8, 24);
-  context.bezierCurveTo(-23, 27, -23, 5, -7, 9);
-  context.closePath();
-  context.moveTo(-7, -11);
-  context.quadraticCurveTo(0, -6, 7, -11);
-  context.stroke();
-  context.beginPath();
-  context.arc(0, 0, 2, 0, Math.PI * 2);
-  context.stroke();
-  context.restore();
+  context.strokeStyle = "#73d9ed"; context.lineWidth = ui;
+  context.beginPath(); context.arc(cx,cy,15*ui,0,Math.PI*2);
+  context.moveTo(cx-26*ui,cy); context.lineTo(cx-9*ui,cy); context.moveTo(cx+9*ui,cy); context.lineTo(cx+26*ui,cy);
+  context.moveTo(cx,cy-26*ui); context.lineTo(cx,cy-9*ui); context.moveTo(cx,cy+9*ui); context.lineTo(cx,cy+26*ui); context.stroke();
 }
 
 function drawFrame(data) {
@@ -383,9 +369,8 @@ canvas.addEventListener("click", event => {
       toast("Пятно должно быть ближе к центру кадра (в пределах ±40%).",true); return;
     }
     action(async () => {
-      const updated = await api("calibration",{aim_x_percent,aim_y_percent});
-      syncAimFields(updated.settings);
-      setCalibrationMode(false);
+      await api("calibration",{aim_x_percent,aim_y_percent});
+      calibrationMode = false; settingsDirty = false; loadSettings(state.settings);
       toast("Поправка сохранена для рабочего расстояния. Наведение остановлено.");
     });
     return;
@@ -408,7 +393,6 @@ $("camera-toggle").addEventListener("click", () => action(async () => {
   if (["live","starting"].includes(state?.camera.status)) await api("camera/stop");
   else { displayedFrame = -1; await api("camera/start",{source:Number($("camera-source").value)}); }
 }));
-for (let index = 4; index <= 9; index++) $("camera-source").add(new Option(`Камера ${index}`, index));
 $("fullscreen").addEventListener("click", () => {
   const promise = document.fullscreenElement ? document.exitFullscreen() : $("video-stage").requestFullscreen();
   promise.catch(error => toast(error.message,true));
@@ -424,12 +408,6 @@ async function refreshPorts() {
       const option = document.createElement("option"); option.value = port.port; option.textContent = port.port || port.description; return option;
     }));
     if (portList.some(port => port.port === current)) $("serial-port").value = current;
-    const laserSelect = $("laser-port");
-    const previousLaserPort = laserSelect.value;
-    const usbPorts = portList.filter(port => port.usb);
-    laserSelect.replaceChildren(new Option("Выберите порт", ""), ...usbPorts.map(port => new Option(port.description, port.port)));
-    laserSelect.value = usbPorts.some(port => port.port === previousLaserPort) ? previousLaserPort :
-      (usbPorts.find(port => /CH340/i.test(port.description))?.port || "");
     if (state) render(state);
   } catch (error) { toast(error.message,true); }
 }
@@ -445,16 +423,14 @@ $("toggle-motors").addEventListener("click",() => action(() => api("motors",{ena
 document.querySelectorAll("[data-pitch]").forEach(button => button.addEventListener("click",() => action(() => api("jog",{client,pitch:Number(button.dataset.pitch),yaw:Number(button.dataset.yaw)}))));
 $("set-home").addEventListener("click",() => action(() => api("home")));
 $("calibrate-laser").addEventListener("click",() => action(async () => {
-  if (calibrationMode) { setCalibrationMode(false); return; }
-  releaseJogKey();
-  await api("stop");
-  setCalibrationMode(true);
+  if (calibrationMode) { calibrationMode = false; return; }
+  if (settingsDirty) { toast("Сначала сохраните параметры или обновите страницу.",true); return; }
+  await api("stop"); calibrationMode = true;
   $("video-stage").scrollIntoView({behavior:"smooth",block:"center"});
 }));
 $("reset-aim").addEventListener("click",() => action(async () => {
-  const updated = await api("calibration",{aim_x_percent:0,aim_y_percent:0});
-  syncAimFields(updated.settings);
-  setCalibrationMode(false);
+  await api("calibration",{aim_x_percent:0,aim_y_percent:0});
+  calibrationMode = false; loadSettings(state.settings);
   toast("Прицел возвращён в центр камеры. Наведение остановлено.");
 }));
 
@@ -470,177 +446,27 @@ form.addEventListener("submit",event => {
   action(async () => { await api("settings",values); loadSettings(values); toast("Настройки сохранены. Наведение остановлено."); });
 });
 $("view-log").addEventListener("click",() => { $("event-panel").open = true; $("event-panel").scrollIntoView({behavior:"smooth",block:"center"}); });
-$("open-fps-log").addEventListener("click",() => $("fps-log").showModal());
 $("view-control").addEventListener("click",() => window.scrollTo({top:0,behavior:"smooth"}));
-const laserHold = $("laser-hold");
-const laserStatus = $("laser-status");
-const trackingDelay = $("tracking-delay");
-const trackingDelayStatus = $("tracking-delay-status");
-const trackingDelaySeconds = $("tracking-delay-seconds");
-let delayedTargetId = null;
-let trackingStartedAt = null;
-let trackingDelayComplete = false;
-let laserPressed = false;
-let laserPending = false;
-
-function updateTrackingDelay(tracking) {
-  const targetId = trackingDelay.checked && tracking?.active ? tracking.target?.id ?? null : null;
-  if (targetId !== delayedTargetId) {
-    delayedTargetId = targetId;
-    trackingStartedAt = targetId === null ? null : performance.now();
-    trackingDelayComplete = false;
-  }
-  trackingDelayStatus.hidden = !trackingDelay.checked;
-  if (trackingDelayComplete) return;
-  const seconds = trackingDelaySeconds.validity.valid && trackingDelaySeconds.value !== "" ? Number(trackingDelaySeconds.value) : 5;
-  trackingDelayComplete = trackingStartedAt !== null && performance.now() - trackingStartedAt >= seconds * 1000;
-  const message = trackingStartedAt === null ? "Ожидаем видимую цель" :
-    trackingDelayComplete ? `Цель сопровождается не менее ${seconds} с` : `Идёт отсчёт ${seconds} с`;
-  if (trackingDelayStatus.textContent !== message) trackingDelayStatus.textContent = message;
-}
-
-trackingDelay.addEventListener("change", () => updateTrackingDelay(state?.tracking));
-trackingDelaySeconds.addEventListener("input", () => {
-  trackingDelayComplete = false;
-  updateTrackingDelay(state?.tracking);
-});
-$("laser-port").addEventListener("change", () => {
-  endLaserHold();
-  laserHold.disabled = true;
-  laserStatus.textContent = "Подключите выбранный порт";
-});
-
-$("laser-connect").addEventListener("click", async event => {
-  const button = event.currentTarget;
-  button.disabled = true;
-  try {
-    await api("laser/prepare", {client, port:$("laser-port").value});
-    laserHold.disabled = false;
-    laserStatus.textContent = "NodeMCU готова";
-  } catch (error) {
-    laserStatus.textContent = error.message;
-  } finally {
-    button.disabled = false;
-  }
-});
-
-async function holdLaser() {
-  if (laserPressed) { endLaserHold(); return; }
-  if (laserHold.disabled || laserPending) return;
-  laserPressed = laserPending = true;
-  try {
-    await api("laser/hold", {client});
-    if (laserPressed) {
-      laserStatus.textContent = "Команда включения подтверждена";
-      laserHold.textContent = "Выключить лазер · L/Д";
-    }
-    while (laserPressed) {
-      await new Promise(resolve => setTimeout(resolve, 65));
-      if (laserPressed) await api("laser/renew", {client});
-    }
-    laserStatus.textContent = "Лазер выключается";
-  } catch (error) {
-    laserHold.disabled = true;
-    laserStatus.textContent = error.message;
-  } finally {
-    laserPressed = false;
-    try { await api("laser/release", {client}); } catch { /* Firmware timeout releases the output. */ }
-    if (!laserHold.disabled) laserStatus.textContent = "Лазер выключен";
-    laserHold.textContent = "Включить лазер · L/Д";
-    laserPending = false;
-  }
-}
-
-function endLaserHold() { laserPressed = false; }
-laserHold.addEventListener("click", holdLaser);
-laserHold.addEventListener("keydown", event => { if (event.code === "Space") event.stopPropagation(); });
-window.addEventListener("blur", endLaserHold);
-window.addEventListener("pagehide", endLaserHold);
-document.addEventListener("visibilitychange", () => { if (document.hidden) endLaserHold(); });
-
-const jogKeys = {KeyW:[1,0], KeyA:[0,-1], KeyS:[-1,0], KeyD:[0,1]};
-let timedJogPending = false;
-let heldJogKey = null;
-
-function releaseJogKey() { heldJogKey = null; }
-
-document.addEventListener("keyup", event => {
-  if (event.code === heldJogKey) releaseJogKey();
-});
-window.addEventListener("blur", releaseJogKey);
-document.addEventListener("visibilitychange", () => { if (document.hidden) releaseJogKey(); });
-
-document.addEventListener("keydown",async event => {
-  if ($("fps-log").open) return;
-  const editing = event.target?.closest?.("input, select, textarea, [contenteditable]:not([contenteditable='false'])");
+document.addEventListener("keydown",event => {
+  const editing = ["INPUT","SELECT","TEXTAREA"].includes(document.activeElement?.tagName);
   if (event.code === "Escape" || event.code === "Space" && !editing) {
-    endLaserHold();
-    releaseJogKey();
-    setCalibrationMode(false);
+    calibrationMode = false;
     event.preventDefault(); api("stop").catch(error => toast(error.message,true));
-    return;
-  }
-  if (event.code === "KeyL" && !editing && !event.ctrlKey && !event.altKey && !event.metaKey && !event.isComposing) {
-    event.preventDefault();
-    if (!event.repeat && !calibrationMode) {
-      holdLaser();
-    }
-    return;
-  }
-  const direction = jogKeys[event.code];
-  if (!direction || editing || calibrationMode || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
-  event.preventDefault();
-  if (event.repeat || timedJogPending || busy) return;
-  if (!state?.controller.connected) { toast("Подключите контроллер", true); return; }
-  const [pitch, yaw] = direction;
-  const pressed = event.timeStamp;
-  timedJogPending = true;
-  heldJogKey = event.code;
-  try {
-    const dispatch = performance.now();
-    const result = await api("jog", {client, pitch, yaw, measure:true});
-    const elapsed = performance.now() - pressed;
-    const lower = Math.max(0, dispatch - pressed) + result.serial_write_ms;
-    $("jog-timing").textContent = result.serial_write_ms === null
-      ? `${event.code.slice(-1)} · команда движения не отправлена`
-      : `${event.code.slice(-1)} · клавиша → запись команды: ${Math.floor(lower)}–${Math.ceil(elapsed)} мс · на сервере: ${number(result.serial_write_ms,1)} мс`;
-    while (heldJogKey === event.code) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-      if (heldJogKey !== event.code) break;
-      if (!(await api("jog", {client, renew:true})).active) break;
-    }
-  } catch (error) {
-    $("jog-timing").textContent = "Замер не получен";
-    toast(error.message, true);
-  } finally {
-    releaseJogKey();
-    try { await api("jog", {client}); } catch { /* The controller lease expires without renewal. */ }
-    timedJogPending = false;
   }
 });
 
 const stream = new EventSource(`/api/events?client=${encodeURIComponent(client)}`);
-let streamOpened = false;
-stream.onopen = () => {
-  // A restarted server resets frame numbers and rotates the command token.
-  // Reload once on reconnection to renew both instead of rejecting new frames.
-  if (streamOpened) { window.location.reload(); return; }
-  streamOpened = true;
-  dot($("connection-dot"),"green"); $("connection-text").textContent = "Локальная панель онлайн"; $("rail-online").classList.add("online"); };
+stream.onopen = () => { dot($("connection-dot"),"green"); $("connection-text").textContent = "Локальная панель онлайн"; $("rail-online").classList.add("online"); };
 stream.onmessage = event => {
   try { const data = JSON.parse(event.data); render(data); drawFrame(data); }
   catch (error) { console.error("Не удалось отобразить кадр",error); }
 };
 stream.onerror = () => {
-  endLaserHold();
-  updateTrackingDelay(null);
-  releaseJogKey();
   dot($("connection-dot"),"red"); $("connection-text").textContent = "Связь с панелью потеряна";
   $("rail-online").classList.remove("online"); $("start-tracking").disabled = true;
 };
 setInterval(() => { if (state?.tracking.active) api("heartbeat",{client}).catch(() => {}); },400);
 window.addEventListener("pagehide",() => {
-  releaseJogKey();
   if (state?.tracking.active) fetch("/api/stop",{method:"POST",headers:{"Content-Type":"application/json","X-Control-Token":token},body:"{}",keepalive:true}).catch(() => {});
   stream.close();
 });
