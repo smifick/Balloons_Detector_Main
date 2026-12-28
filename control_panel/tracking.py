@@ -104,7 +104,7 @@ class Tracker:
 
     def confirmed(self, now):
         return [track.public() for track in self.tracks.values()
-                if track.visible and track.streak >= self.confirmations and now - track.seen_at < 0.2]
+                if track.visible and track.streak >= self.confirmations and now - track.seen_at <= self.max_age]
 
 
 @dataclass
@@ -162,17 +162,22 @@ class MotionControl:
         self.braking_axes = []
 
         def approach_speed(error, half_frame, gain, velocity, axis):
-            # Predict closing motion only. Prediction can brake to zero, never
-            # reverse before the measured target has actually crossed the aim.
-            distance_to_aim = abs(error)
-            if error * velocity < 0:
-                distance_to_aim = max(0.0, distance_to_aim - abs(velocity)*settings.braking_lookahead)
-                if distance_to_aim < abs(error) and abs(error) > settings.deadband_px:
-                    self.braking_axes.append(axis)
-            # Reach the selected speed away from the target; taper only near
-            # the deadband. Gain controls the width of this braking region.
-            distance = max(0.0, distance_to_aim - settings.deadband_px)
-            return math.copysign(settings.max_speed * math.tanh(gain * distance / half_frame), error)
+            # The command keeps the sign of the measured error, so prediction
+            # cannot reverse before the target has actually crossed the aim.
+            # Closing speed may reduce the command, but it must not cancel it
+            # while the target is still outside the deadband: that stop is what
+            # made the gimbal creep instead of following.
+            distance = max(0.0, abs(error) - settings.deadband_px)
+            command = settings.max_speed * math.tanh(gain * distance / half_frame)
+            if distance > 0 and error * velocity < 0 and settings.braking_lookahead > 0:
+                closing = abs(velocity)
+                if closing > 1:
+                    time_to_aim = distance / closing
+                    if time_to_aim < settings.braking_lookahead:
+                        self.braking_axes.append(axis)
+                        scale = max(0.25, time_to_aim / settings.braking_lookahead)
+                        command *= scale
+            return math.copysign(command, error)
 
         yaw = approach_speed(ex, width / 2, settings.gain_yaw, self.image_velocity[0], "Yaw")
         pitch = -approach_speed(ey, height / 2, settings.gain_pitch, self.image_velocity[1], "Pitch")

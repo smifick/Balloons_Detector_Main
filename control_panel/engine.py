@@ -17,6 +17,9 @@ from .sbgc import SimpleBGC, SimulatedBGC
 from .tracking import MotionControl, MotionSettings, Tracker, aim_point
 
 ROOT = Path(__file__).resolve().parents[1]
+# A CPU frame often takes longer than 0.2 s. End aiming only when the camera
+# has actually stalled, not after one slow identification.
+CAMERA_STALL_S = 1.0
 
 
 class Engine:
@@ -161,7 +164,7 @@ class Engine:
             track = self.tracker.tracks.get(track_id)
             now = time.monotonic()
             if track_id is not None and (not track or not track.visible or
-                    track.streak < self.tracker.confirmations or now - track.seen_at > 0.2):
+                    track.streak < self.tracker.confirmations or now - track.seen_at > self.tracker.max_age):
                 raise ValueError("Цель уже не видна. Выберите шарик на текущем кадре.")
             self._stop_locked("Цель выбрана. Нажмите «Начать наведение».")
             self.selected_id = track_id
@@ -201,10 +204,10 @@ class Engine:
             now = time.monotonic()
             if self.active and self.owner != client:
                 raise ValueError("Управление уже запущено в другой вкладке")
-            if self.camera_status != "live" or now - self.frame_at > 0.2:
+            if self.camera_status != "live" or now - self.frame_at >= CAMERA_STALL_S:
                 raise ValueError("Нет свежего изображения камеры")
             track = self.tracker.tracks.get(self.selected_id)
-            if not track or not track.visible or track.streak < self.tracker.confirmations or now - track.seen_at > 0.2:
+            if not track or not track.visible or track.streak < self.tracker.confirmations or now - track.seen_at > self.tracker.max_age:
                 raise ValueError("Выберите подтверждённую цель на видео")
             self._configure_locked()
             self.owner = client
@@ -344,12 +347,12 @@ class Engine:
                     self._stop_locked("Проверка направления завершена")
                 elif self.active:
                     track = self.tracker.tracks.get(self.selected_id)
-                    if self.camera_status != "live" or now - self.frame_at > 0.2:
+                    if self.camera_status != "live" or now - self.frame_at >= CAMERA_STALL_S:
                         self._stop_locked("Камера не отдаёт свежие кадры")
                     elif not track:
                         self._stop_locked("Выбранная цель потеряна. Выберите шарик снова.")
                         self.log(self.reason, "warning")
-                    elif not track.visible or now - track.seen_at > 0.15:
+                    elif not track.visible or now - track.seen_at > self.tracker.max_age:
                         self.motion.reset()
                         self.reason = "Цель временно не видна — движение остановлено"
                     else:
@@ -538,7 +541,7 @@ class Engine:
     def snapshot(self, with_frame=False):
         with self.lock:
             now = time.monotonic()
-            tracks = self.tracker.confirmed(now) if self.camera_status == "live" and now - self.frame_at < 0.2 else []
+            tracks = self.tracker.confirmed(now) if self.camera_status == "live" and now - self.frame_at <= CAMERA_STALL_S else []
             target = next((track for track in tracks if track["id"] == self.selected_id), None)
             if target:
                 cx, cy = target["center"]

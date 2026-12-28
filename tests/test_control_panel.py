@@ -252,7 +252,7 @@ def test_predictive_braking_uses_new_frames_and_never_reverses_before_crossing()
     motion.compute(target(100,1),(640,480),(0,0),settings,.02)
     motion.yaw_speed = 30
     _, yaw, ex, _ = motion.compute(target(40,1.1),(640,480),(0,0),settings,.02)
-    assert ex == 40 and yaw == 0  # Brake while measured target is still to the right.
+    assert ex == 40 and 0 < yaw < 30  # Slows while closing, still drives toward the target.
     velocity = motion.image_velocity[:]
     motion.compute(target(40,1.1),(640,480),(0,0),settings,.02)
     assert motion.image_velocity == velocity  # Repeated control ticks aren't new video frames.
@@ -270,16 +270,23 @@ def test_predictive_approach_settles_with_motor_inertia_and_delayed_frames(delay
     velocity=0.0
     observations=[error]*round(delay/dt)
     errors=[]
+    crossings=0
     for step in range(900):
         observed=observations.pop(0)
         target={'id':1,'observed_at':1+step*dt,'box':[315+observed,235,325+observed,245]}
         _,command,_,_=motion.compute(target,(640,480),(0,0),settings,dt)
         velocity+=max(-60*dt,min(60*dt,(command-velocity)*dt/.16))
+        previous=error
         error-=velocity*(640/65)*dt
+        if previous*error < 0:
+            crossings+=1
         observations.append(error)
         errors.append(error)
+    # A late frame may carry the aim past the target. The run has to come back
+    # and stay there; it must not stop while the target is still off the aim.
     assert max(abs(x) for x in errors[-100:])<1.5
-    assert max((-1 if initial_error>0 else 1)*x for x in errors)<3
+    assert crossings<=6
+    assert max(abs(x) for x in errors)<=abs(initial_error)+1
 
 
 @pytest.fixture
@@ -303,6 +310,18 @@ def ready_engine(engine):
     engine.arm("test-client-123")
     engine.control_tick(dt=0.02)
     return selected
+
+
+def test_short_detection_gap_keeps_aiming(engine):
+    selected = ready_engine(engine)
+    assert engine.command["yaw"] > 0
+    stale = time.monotonic()
+    engine.frame_at = stale - 0.4
+    engine.tracker.tracks[selected].seen_at = stale - 0.4
+    engine.control_tick(dt=0.02)
+    assert engine.active
+    assert engine.command["yaw"] > 0
+    assert engine.reason != "Цель временно не видна — движение остановлено"
 
 
 def test_one_miss_does_not_stop_aim_or_switch_target(engine):
