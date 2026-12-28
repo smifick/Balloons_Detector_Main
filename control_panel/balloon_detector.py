@@ -3,6 +3,11 @@ import os
 import shutil
 from pathlib import Path
 
+# A balloon filling the frame is one object at this size. At 640 and 960 the same
+# picture breaks into texture cells, and the cells on a person and furniture also pass.
+COARSE_IMAGE_SIZE = 256
+CLOSE_BALLOON_FRACTION = 0.12
+
 
 def intel_gpu_name():
     """Return the Intel iGPU name when OpenVINO can compile for it."""
@@ -53,6 +58,50 @@ def inference_target(root, weights: Path):
     return "cpu", "CPU", weights
 
 
+def _center(box):
+    return (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+
+
+def _size(box):
+    return max(0.0, box[2] - box[0]), max(0.0, box[3] - box[1])
+
+
+def _contains(outer, inner, pad):
+    width, height = _size(outer)
+    cx, cy = _center(inner)
+    return (outer[0] - width * pad) <= cx <= (outer[2] + width * pad) and (
+        outer[1] - height * pad) <= cy <= (outer[3] + height * pad)
+
+
+def fuse_balloon_boxes(coarse, fine, frame_shape):
+    """Keep one box for a close balloon and the fine boxes that are somewhere else.
+
+    The trained size still reports a distant balloon. Boxes on the close balloon's
+    texture, and the small boxes on whoever is holding it, are not separate targets.
+    """
+    height, width = frame_shape[:2]
+    large = []
+    for detection in coarse:
+        box_width, box_height = _size(detection["box"])
+        if box_width < CLOSE_BALLOON_FRACTION * width or box_height < CLOSE_BALLOON_FRACTION * height:
+            continue
+        if box_height <= 0 or not 0.65 <= box_width / box_height <= 1.55:
+            continue
+        large.append(detection)
+    if not large:
+        return list(fine)
+    kept = list(large)
+    for detection in fine:
+        box = detection["box"]
+        box_width, box_height = _size(box)
+        if box_width < CLOSE_BALLOON_FRACTION * width or box_height < CLOSE_BALLOON_FRACTION * height:
+            continue
+        if any(_contains(item["box"], box, 0.15) for item in large):
+            continue
+        kept.append(detection)
+    return kept
+
+
 class BalloonDetector:
     def __init__(self, root, source, inference_size):
         from detection_filter import is_excluded, load_regions
@@ -74,11 +123,24 @@ class BalloonDetector:
         self._load_regions = load_regions
         self._is_excluded = is_excluded
 
+    def _predict(self, frame, threshold, image_size):
+        result = self.model.predict(frame, conf=threshold, iou=0.4, imgsz=image_size,
+                                    device=self.device, verbose=False)[0]
+        data = result.boxes.data if result.boxes is not None else []
+        found = []
+        for box in data.cpu().tolist():
+            if len(box) < 5 or box[-2] < threshold:
+                continue
+            if self._is_excluded(box[:4], frame.shape[:2], self.regions):
+                continue
+            found.append({"box": [float(value) for value in box[:4]], "confidence": float(box[-2])})
+        return found
+
     def detect(self, frame, threshold):
         if self.regions is None:
             self.regions = self._load_regions(self.root / "camera_exclusions.json", self.source, frame.shape)
-        result = self.model.predict(frame, conf=threshold, iou=0.4, imgsz=self.inference_size,
-                                    device=self.device, verbose=False)[0]
-        boxes = result.boxes.data.cpu().tolist()
-        return [{"box": box[:4], "confidence": box[-2]} for box in boxes
-                if box[-2] >= threshold and not self._is_excluded(box[:4], frame.shape[:2], self.regions)]
+        fine = self._predict(frame, threshold, self.inference_size)
+        if self.inference_size == COARSE_IMAGE_SIZE:
+            return fine
+        coarse = self._predict(frame, threshold, COARSE_IMAGE_SIZE)
+        return fuse_balloon_boxes(coarse, fine, frame.shape)

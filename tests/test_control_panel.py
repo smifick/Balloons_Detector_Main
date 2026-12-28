@@ -161,6 +161,32 @@ def test_old_firmware_sets_acceleration_outside_the_config_packet(monkeypatch):
     board.close()
 
 
+def test_close_balloon_keeps_one_box_and_a_separate_distant_one():
+    from control_panel.balloon_detector import fuse_balloon_boxes
+
+    coarse = [{"box": [400, 200, 1000, 800], "confidence": 0.8}]
+    fine = [
+        {"box": [520, 320, 590, 390], "confidence": 0.98},
+        {"box": [180, 360, 250, 440], "confidence": 0.8},
+        {"box": [1180, 40, 1420, 300], "confidence": 0.7},
+    ]
+    fused = fuse_balloon_boxes(coarse, fine, (1080, 1440))
+    assert [item["box"] for item in fused] == [
+        [400, 200, 1000, 800],
+        [1180, 40, 1420, 300],
+    ]
+
+
+def test_no_close_balloon_leaves_the_fine_detections():
+    from control_panel.balloon_detector import fuse_balloon_boxes
+
+    fine = [{"box": [10, 10, 50, 50], "confidence": 0.6},
+            {"box": [400, 200, 470, 280], "confidence": 0.9}]
+    assert fuse_balloon_boxes([], fine, (1080, 1440)) == fine
+    wide = [{"box": [100, 400, 900, 520], "confidence": 0.6}]
+    assert fuse_balloon_boxes(wide, fine, (1080, 1440)) == fine
+
+
 def test_single_frame_false_positive_is_never_confirmed():
     tracker = Tracker()
     assert tracker.update([detection()], 1) == []
@@ -828,6 +854,7 @@ def test_frame_timeout_coasts_until_the_frame_is_lost(engine, age, commands):
     now = time.monotonic()
     engine.frame_at = now - age
     engine.tracker.tracks[selected].seen_at = now - age
+    engine.tracker.tracks[selected].yolo_at = now - age
     engine.telemetry_at = now
     engine.last_poll = now
     assert bool(engine.tracker.confirmed(now)) is commands
@@ -904,6 +931,7 @@ def test_slow_hd_frame_keeps_the_command_then_stops_when_the_camera_stalls(engin
     now = time.monotonic()
     engine.frame_at = now - 0.32
     engine.tracker.tracks[selected].seen_at = now - 0.32
+    engine.tracker.tracks[selected].yolo_at = now - 0.32
     engine.telemetry_at = now
     engine.last_poll = now
     engine.control_tick(now=now)
@@ -959,7 +987,20 @@ def test_one_missed_detection_keeps_the_image_speed():
     assert tracker.tracks[1].vx == pytest.approx(speed_x)
     assert tracker.follow_box(1, [430, 212, 470, 252], 1.16)
     assert tracker.tracks[1].seen_at == 1.16
+    assert tracker.tracks[1].yolo_at == pytest.approx(1.10)
     assert tracker.tracks[1].visible
+
+
+def test_template_follow_cannot_keep_a_detector_miss_on_screen():
+    tracker = Tracker()
+    for stamp in (1.0, 1.03, 1.06):
+        tracker.update([detection((100, 100, 140, 140))], stamp)
+    track_id = tracker.confirmed(1.06)[0]["id"]
+    assert tracker.follow_box(track_id, [110, 100, 150, 140], 1.20)
+    assert tracker.confirmed(1.20)
+    assert tracker.follow_box(track_id, [400, 100, 440, 140], 1.70) is False
+    assert tracker.confirmed(1.70) == []
+    assert tracker.tracks[track_id].yolo_at == pytest.approx(1.06)
 
 
 def test_aim_reads_the_gimbal_at_the_frame_instant(engine):

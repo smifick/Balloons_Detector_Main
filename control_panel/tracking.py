@@ -45,6 +45,7 @@ class Track:
     box: list[float]
     confidence: float
     seen_at: float
+    yolo_at: float = 0.0
     streak: int = 1
     visible: bool = True
     vx: float = 0
@@ -139,14 +140,15 @@ class Tracker:
                 track.streak = track.streak + 1 if track.visible else 1
             track.established = track.established or track.streak >= self.confirmations
             track.box, track.confidence = list(box), detections[i]["confidence"]
-            track.seen_at, track.visible = now, True
+            track.seen_at, track.visible, track.yolo_at = now, True, now
             used_tracks.add(key)
             used_detections.add(i)
         for key, track in self.tracks.items():
             if key not in used_tracks:
                 # One missed detector frame must not wipe an established lock or its speed.
                 # Ambiguous crossings still drop the lock: guessing an identity would aim at the wrong balloon.
-                if track.established and key not in ambiguous_tracks and now - track.seen_at <= self.max_age:
+                # Template follow refreshes seen_at. Only a real detector hit keeps the lock.
+                if track.established and key not in ambiguous_tracks and now - track.yolo_at <= self.max_age:
                     continue
                 track.visible, track.streak = False, 0
         for i, detection in enumerate(detections):
@@ -154,13 +156,13 @@ class Tracker:
                     key in ambiguous_tracks and index == i for _, key, index in candidates):
                 key = self.next_id
                 self.next_id += 1
-                self.tracks[key] = Track(key, list(detection["box"]), detection["confidence"], now)
+                self.tracks[key] = Track(key, list(detection["box"]), detection["confidence"], now, yolo_at=now)
         return self.confirmed(now)
 
     def follow_box(self, track_id, box, now):
         """Move an established box to the camera-rate match. Does not confirm a new target."""
         track = self.tracks.get(track_id)
-        if track is None or not track.established:
+        if track is None or not track.established or now - track.yolo_at > self.max_age:
             return False
         old_x, old_y = center(track.box)
         x, y = center(box)
@@ -175,7 +177,7 @@ class Tracker:
 
     def confirmed(self, now):
         return [track.public() for track in self.tracks.values()
-                if self.ready(track) and now - track.seen_at <= self.max_age]
+                if self.ready(track) and now - track.yolo_at <= self.max_age]
 
 
 @dataclass

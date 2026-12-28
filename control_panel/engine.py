@@ -70,6 +70,7 @@ def correct_detections(tracker, detections, anchors):
                 "box": [current[0] + shift_x, current[1] + shift_y,
                         current[2] + shift_x, current[3] + shift_y],
                 "confidence": detection["confidence"],
+                "seed_box": list(box),
             })
             matched.add(best_id)
             continue
@@ -82,23 +83,40 @@ def correct_detections(tracker, detections, anchors):
                 near_visible = True
                 break
         if not near_visible:
-            corrected.append({"box": list(box), "confidence": detection["confidence"]})
+            corrected.append({"box": list(box), "confidence": detection["confidence"], "seed_box": list(box)})
     return corrected
 
 
-def _seed_updated(follower, gray, tracker, captured_at):
+def _seed_updated(follower, gray, tracker, captured_at, corrected=None):
+    """Learn the patch from the frame YOLO saw, at the raw box, not the shifted one."""
+    seeds = []
+    if corrected:
+        for item in corrected:
+            seeds.append((center(item["box"]), item.get("seed_box", item["box"])))
     for track in tracker.tracks.values():
-        if track.visible and track.seen_at == captured_at:
-            follower.seed(track.id, gray, track.box)
+        if not (track.visible and track.seen_at == captured_at):
+            continue
+        box = track.box
+        if seeds:
+            tx, ty = center(track.box)
+            box = None
+            for (sx, sy), seed_box in seeds:
+                if abs(tx - sx) < 1 and abs(ty - sy) < 1:
+                    box = seed_box
+                    break
+            if box is None:
+                continue
+        follower.seed(track.id, gray, box)
 
 
-def apply_yolo(tracker, follower, gray, detections, anchors, captured_at):
+def apply_yolo(tracker, follower, detected_gray, detections, anchors, captured_at):
     """Fold one detector result into the current frame. Returns False when nothing usable arrived."""
     corrected = correct_detections(tracker, detections, anchors) if detections else []
     if detections and not corrected:
         return False
     tracker.update(corrected, captured_at)
-    _seed_updated(follower, gray, tracker, captured_at)
+    if detected_gray is not None:
+        _seed_updated(follower, detected_gray, tracker, captured_at, corrected)
     return True
 
 
@@ -340,7 +358,7 @@ class Engine:
             track = self.tracker.tracks.get(track_id)
             now = time.monotonic()
             if track_id is not None and (not track or not track.visible or
-                    not self.tracker.ready(track) or now - track.seen_at > self.tracker.max_age):
+                    not self.tracker.ready(track) or now - track.yolo_at > self.tracker.max_age):
                 raise ValueError("Цель уже не видна. Выберите шарик на текущем кадре.")
             self._stop_locked("Цель выбрана. Нажмите «Начать наведение».")
             self.selected_id = track_id
@@ -383,7 +401,7 @@ class Engine:
             if self.camera_status != "live" or now - self.frame_at > self.tracker.max_age:
                 raise ValueError("Нет свежего изображения камеры")
             track = self.tracker.tracks.get(self.selected_id)
-            if not track or not track.visible or not self.tracker.ready(track) or now - track.seen_at > self.tracker.max_age:
+            if not track or not track.visible or not self.tracker.ready(track) or now - track.yolo_at > self.tracker.max_age:
                 raise ValueError("Выберите подтверждённую цель на видео")
             self._configure_locked()
             self.owner = client
@@ -483,7 +501,7 @@ class Engine:
                     track = self.tracker.tracks.get(self.selected_id)
                     if self.camera_status != "live" or now - self.frame_at > self.tracker.max_age:
                         self._stop_locked("Камера не отдаёт свежие кадры")
-                    elif not track or not self.tracker.ready(track) or now - track.seen_at > self.tracker.max_age:
+                    elif not track or not self.tracker.ready(track) or now - track.yolo_at > self.tracker.max_age:
                         self.motion.reset()
                         self.reason = "Ожидаем возвращения выбранного шарика — подвес остановлен"
                     else:
@@ -678,6 +696,7 @@ class Engine:
                             "stamp": captured_at,
                             "detections": detections,
                             "anchors": anchors,
+                            "gray": cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
                             "device": detector.device_name,
                             "infer_ms": (completed - infer_start) * 1000,
                             "infer_start": infer_start,
@@ -728,7 +747,8 @@ class Engine:
                     absorbed = False
                     if message is not None:
                         absorbed = apply_yolo(
-                            self.tracker, follower, gray, message["detections"], message["anchors"], captured_at)
+                            self.tracker, follower, message.get("gray"), message["detections"],
+                            message["anchors"], captured_at)
                         self.inference_ms = message["infer_ms"]
                         if message["device"] != self.device:
                             self.device = message["device"]
@@ -736,7 +756,8 @@ class Engine:
                     followed = follow_established(self.tracker, follower, gray, captured_at)
                     anchors = {
                         track.id: center(track.box)
-                        for track in self.tracker.tracks.values() if track.visible
+                        for track in self.tracker.tracks.values()
+                        if track.visible and captured_at - track.yolo_at <= self.tracker.max_age
                     }
                     threshold = self.settings.confidence
                     ready = time.perf_counter()
